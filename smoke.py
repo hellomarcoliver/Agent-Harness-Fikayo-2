@@ -1,9 +1,9 @@
 from dotenv import load_dotenv
-import anthropic
+from anthropic import Anthropic
 
 load_dotenv()
 
-client = anthropic.Anthropic()
+client = Anthropic()
 
 response = client.messages.create(
     model="claude-haiku-5-5",
