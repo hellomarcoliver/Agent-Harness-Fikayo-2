@@ -59,10 +59,27 @@ class ToolRegistry:
         if name not in self._tools:
             return f"error: unknown tool '{name}'"
 
+        tool = self._tools[name]
+        if not isinstance(arguments, dict):
+            return (
+                f"error: invalid arguments for {name}; expected object, "
+                f"got {type(arguments).__name__}"
+            )
+
+        required = tool.schema.get("required", [])
+        missing = [key for key in required if key not in arguments]
+        if missing:
+            received = ", ".join(sorted(arguments)) or "(none)"
+            missing_text = ", ".join(missing)
+            return (
+                f"error: invalid arguments for {name}; missing required "
+                f"arguments: {missing_text}; received keys: {received}"
+            )
+
         # Run the tool, catching any exception so a buggy call doesn't crash the loop.
         # The model sees the error string and decides what to do next.
         try:
-            result = self._tools[name].function(**arguments)
+            result = tool.function(**arguments)
             return str(result)
         except Exception as e:
             return f"error: {type(e).__name__}: {e}"

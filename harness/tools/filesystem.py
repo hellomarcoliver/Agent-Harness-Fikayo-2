@@ -1,6 +1,8 @@
 """Filesystem tools: read, write, list, delete — all bounded to the workspace."""
 
 from pathlib import Path
+from typing import Annotated
+from pydantic import Field
 from harness.tools.registry import tool
 
 
@@ -40,7 +42,13 @@ def read(path: str) -> str:
 
 
 @tool
-def write(path: str, content: str) -> str:
+def write(
+    path: Annotated[str, Field(description="Workspace-relative path to overwrite.")],
+    content: Annotated[
+        str,
+        Field(description="Complete file contents to write, including any newlines."),
+    ],
+) -> str:
     """Write content to a file in the workspace, creating it if needed.
     Overwrites the file if it already exists. Returns confirmation with byte count."""
     # Step 1: resolve the target path safely.

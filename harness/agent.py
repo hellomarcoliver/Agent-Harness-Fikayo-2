@@ -1,4 +1,5 @@
 import os
+import logging
 from dotenv import load_dotenv
 from anthropic import Anthropic
 
@@ -6,6 +7,7 @@ from harness.tools import registry
 from harness.memory import load_agents_md
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 # load_dotenv() loads .env values into the process environment.
 # os.getenv() checks that process environment, including values loaded by
@@ -54,6 +56,24 @@ already initialized as a git repo. Use git to:
 - Write meaningful commit messages — describe what changed and why, in the present tense (e.g., "add user authentication module").
 - Branch experiments. When trying an alternative approach, create a branch first so the main line of work stays intact.
 
+You have one more tool: `bash`. It executes shell commands in the           
+workspace with full shell interpretation — pipes, redirects, and command
+chaining all work. Use bash for anything the specific tools above don't
+cover: running scripts (python foo.py, node foo.js), invoking system
+utilities (grep, find, curl, wc, sort, awk), installing packages
+(pip install ...), or exploring the environment (ls, pwd, which python).
+
+Prefer the specific tools when they apply. If the task is to read a
+file, use `read`, not `bash("cat file.md")`. If the task is to commit,
+use `git_commit`, not `bash("git commit ...")`. The specific tools are
+safer, faster, and clearer to trace. Reach for `bash` when the specific
+tools don't cover what you need — which is often, because software work
+is varied.
+
+Bash commands see the workspace as their working directory. `cd` inside
+a bash command does not persist to the next tool call; each bash
+invocation starts fresh from the workspace root.
+
 The workspace contains an `AGENTS.md` file — your durable memory across sessions. It is automatically loaded into your context at the start of
 every session. Update it (using the `write` tool) when you learn something worth remembering for future sessions. Good things to write:
 - Project context: what this codebase is, what it does, who uses it
@@ -68,6 +88,23 @@ this project?)", replace the hint with real content as you fill it in.
 """
 
 MAX_TOOL_ROUNDS = 10
+MAX_TOKENS = 1024
+
+
+def _log_response_usage(response, phase):
+    """Log response termination and output budget usage without response content."""
+    usage = getattr(response, "usage", None)
+    output_tokens = getattr(usage, "output_tokens", None)
+    logger.warning(
+        "model response phase=%s provider=%s model=%s stop_reason=%s "
+        "output_tokens=%s max_tokens=%s",
+        phase,
+        PROVIDER,
+        MODEL,
+        getattr(response, "stop_reason", None),
+        output_tokens,
+        MAX_TOKENS,
+    )
 
 
 def _assistant_content_block(block):
@@ -128,21 +165,32 @@ def run():
             "content": user_input
         })
 
-        # 4. Call the model with the full conversation so far and all tools.
+        # 4. Start a ReAct cycle: reason -> tool call -> tool result -> reason.
+        #
+        # The first model call may return either final text or one or more
+        # Anthropic "tool_use" blocks. The loop below keeps calling the model
+        # whenever tools are requested, returning each tool result to the model
+        # so it can reason about the result and decide what to do next.
         response = client.messages.create(
             model=MODEL,
-            max_tokens=1024,
+            max_tokens=MAX_TOKENS,
             messages=messages,
             system=system_blocks,
             extra_body=EXTRA_BODY,
             tools=registry.get_anthropic_schemas()
         )
+        _log_response_usage(response, "initial")
 
+        # ReAct loop: continue while the model requests tools. Each pass through
+        # this loop represents one tool round: execute the requested tools,
+        # append their results to history, then ask the model to reason again.
         tool_round = 0
         while True:
             tool_uses = [
                 block for block in response.content if block.type == "tool_use"
             ]
+            # No tool_use blocks means the model has finished reasoning and
+            # returned its final text response for this user turn.
             if not tool_uses:
                 break
             if tool_round >= MAX_TOOL_ROUNDS:
@@ -150,8 +198,9 @@ def run():
                     f"Model requested tools for {MAX_TOOL_ROUNDS} consecutive rounds"
                 )
 
-            # Step 1: record the model's tool-call message in history so the
-            # upcoming tool-result messages have something to reference.
+            # Step 1 (reason -> tool call): record the model's tool-use blocks
+            # in history. Anthropic requires the original tool_use IDs to remain
+            # in the conversation so it can match the upcoming tool results.
             messages.append({
                 "role": "assistant",
                 "content": [
@@ -160,10 +209,50 @@ def run():
                 ],
             })
 
-            # Step 2: run each requested tool and append its result to history,
-            # using the matching tool_use_id so the model can pair them up.
+            # Step 2 (execute tools): run each requested tool. Each result uses
+            # the matching tool_use_id so Anthropic can pair it with the exact
+            # tool call that produced it.
             tool_results = []
             for call in tool_uses:
+                input_keys = (
+                    sorted(call.input)
+                    if isinstance(call.input, dict)
+                    else []
+                )
+                logger.debug(
+                    "dispatching tool name=%s id=%s input_type=%s input_keys=%s",
+                    call.name,
+                    call.id,
+                    type(call.input).__name__,
+                    input_keys,
+                )
+                if call.name == "write":
+                    content_present = (
+                        isinstance(call.input, dict)
+                        and "content" in call.input
+                    )
+                    content = call.input.get("content") if content_present else None
+                    content_type = type(content).__name__ if content_present else "missing"
+                    content_length = (
+                        len(content)
+                        if content_present and isinstance(content, (str, bytes))
+                        else None
+                    )
+                    if content_present:
+                        logger.debug(
+                            "write content_present=true content_type=%s content_length=%s",
+                            content_type,
+                            content_length,
+                        )
+                    else:
+                        logger.warning(
+                            "write tool call missing content provider=%s model=%s "
+                            "id=%s input_keys=%s",
+                            PROVIDER,
+                            MODEL,
+                            call.id,
+                            input_keys,
+                        )
                 result = registry.dispatch(call.name, call.input)
                 tool_results.append({
                     "type": "tool_result",
@@ -172,20 +261,24 @@ def run():
                 })
             messages.append({"role": "user", "content": tool_results})
 
-            # Step 3: re-call the model now that the tool results are in
-            # context. This second call produces the model's final text reply.
+            # Step 3 (tool result -> reason again): send the tool results back
+            # to the model as a user message. The next response may contain
+            # another tool_use block, which keeps the ReAct loop going, or final
+            # text, which exits the loop.
             response = client.messages.create(
                 model=MODEL,
-                max_tokens=1024,
+                max_tokens=MAX_TOKENS,
                 messages=messages,
                 system=system_blocks,
                 extra_body=EXTRA_BODY,
                 tools=registry.get_anthropic_schemas(),
             )
+            _log_response_usage(response, "after_tool")
             tool_round += 1
 
         # By here, response is the model's final text response for this turn —
-        # either from the first call (no tools needed) or the second (after dispatch).
+        # either from the first call (no tools needed) or after one or more
+        # tool-result -> reason-again ReAct rounds.
         assistant_text = "".join(
             block.text for block in response.content if block.type == "text"
         ) or "(no text response)"
